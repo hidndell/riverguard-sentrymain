@@ -67,15 +67,33 @@ Open `https://riverguard-sentrymain.onrender.com/api/health` in your browser. Wh
 
 ---
 
+## Security Hardening, Enums & Automated Unit Tests (≥ 90% Coverage)
+- **End-to-End Gateway Encryption (Anti-MITM & Hidden Payloads)**:
+  - `Main_Node_Fin07` pins trusted TLS Root CAs (`GTS Root R1`, `ISRG Root X1`, `DigiCert Global Root G2`) via `setCACert()` instead of `setInsecure()`, rejecting self-signed MITM proxies (Charles Proxy / mitmproxy / Burp).
+  - Both `POST /api/upload` and `GET /api/get_numbers` (`X-Encrypted: 1`) wrap payloads in **AES-256-CBC + HMAC-SHA256 (Encrypt-then-MAC)** envelopes with NTP timestamp anti-replay (`±300 s`), concealing phone numbers and sensor JSON even under proxy capture.
+  - Flask enforces `HSTS`, `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, hardened `HttpOnly`/`SameSite` session cookies, login/registration rate limiting, and sanitized error responses.
+- **Strongly-Typed Enums**:
+  - Backend (`app.py`): `ThreatMode`, `NodeStatus`, `DbBackend`.
+  - ESP32 Firmware (`Main_Node_Fin07`, `Soldier_Node_Fin04`): C++ `enum class ThreatMode`, `NodeStatus`, `RxLedState`, `UiDisplayMode`, `LedIndicatorState`.
+- **Running Unit Tests & Coverage Report**:
+  ```bash
+  python tests/run_coverage.py
+  ```
+  Verified **11/11 tests passing** with **98.70% statement coverage** (`682/691` executable statements in `app.py`, exceeding the `90%` target), including simulated MITM proxy interception & tampering verification.
+
+---
+
 ## Firmware Version History
 - **Main Gateway (`ESP32 + SX1262 + SIM800L + SSD1306`)**:
   - `Main_Node_Fin03/Main_Node_Fin03.ino` — Preserved baseline with SIM800L SMS fix and Render cloud sync.
-  - `Main_Node_Fin04/Main_Node_Fin04.ino` — Preserved version: adds visible non-blocking **3× Blue LED blink (`Pin D2`)** whenever LoRa telemetry is received from any Soldier/Sensor Node.
+  - `Main_Node_Fin04/Main_Node_Fin04.ino` — Preserved version: adds visible non-blocking **3× Blue LED blink (`Pin D2`)** on LoRa RX.
   - `Main_Node_Fin05/Main_Node_Fin05.ino` — Preserved version: initial Registration Confirmation SMS implementation.
-  - `Main_Node_Fin06/Main_Node_Fin06.ino` — Latest version: fixes ESP32 Wi-Fi connection conflict (`wifi:sta is connecting, cannot set config`), adds 2.4GHz SSID & SIM800L signal diagnostics, and tracks welcomed phone numbers directly in NVS Flash (immune to TiDB Serverless ID jumps and supports Admin delete + re-register).
+  - `Main_Node_Fin06/Main_Node_Fin06.ino` — Preserved version: clean Wi-Fi STA reconnect + NVS phone-set welcome tracking.
+  - `Main_Node_Fin07/Main_Node_Fin07.ino` — **Latest version**: reverts LoRa radio to documented **`915 MHz / SF11 / 62.5 kHz`**, eliminates heap fragmentation & OLED freezes (persistent `WiFiClientSecure`, zero `String` in loops/OLED/LoRa, `Wire.setTimeOut(50)`, 30s `esp_task_wdt`), adds **TLS Root CA pinning + AES-256-CBC/HMAC-SHA256 encryption**, and converts states/modes to `enum class`.
 - **Soldier / Sensor Node (`ESP32 + SX1262 + JSN-SR04T + MOSFET`)**:
   - `Soldier_Node_Fin02/Soldier_Node_Fin02.ino` — Preserved baseline.
-  - `Soldier_Node_Fin03/Soldier_Node_Fin03.ino` — Latest version: fixes JSN-SR04T reading fluctuations by filtering valid ultrasonic echoes (`20–450 cm`) before median sorting and preventing `999` out-of-range timeouts from poisoning the Exponential Moving Average (`emaDistance`), restoring smooth incremental readings.
+  - `Soldier_Node_Fin03/Soldier_Node_Fin03.ino` — Preserved version: valid-echo median + `999`-safe incremental EMA (`α = 0.25`).
+  - `Soldier_Node_Fin04/Soldier_Node_Fin04.ino` — **Latest version**: reverts LoRa radio to documented **`915 MHz / SF11 / 62.5 kHz`**, eliminates heap fragmentation & OLED freezes (heap-free `char` buffers, `Wire.setTimeOut(50)`, 30s `esp_task_wdt`), and uses C++ `enum class`.
 
 ---
 

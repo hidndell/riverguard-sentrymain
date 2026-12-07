@@ -4,8 +4,11 @@ import ssl
 import hmac
 import json
 import time
+import base64
+import hashlib
 import sqlite3
 import threading
+from enum import Enum, IntEnum
 from datetime import datetime, timezone
 from functools import wraps
 from urllib.parse import urlparse, unquote
@@ -15,6 +18,8 @@ from flask import (
 )
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import padding as sym_padding
 
 try:
     import pymysql
@@ -30,17 +35,71 @@ try:
 except ImportError:
     HAS_PSYCOPG2 = False
 
+
+# =========================================================
+# STRONGLY-TYPED DOMAIN ENUMS (REPLACES MAGIC NUMBERS/STRINGS)
+# =========================================================
+class ThreatMode(IntEnum):
+    SAFE = 1
+    WARNING = 2
+    CRITICAL = 3
+
+    @classmethod
+    def from_raw(cls, value, default=None):
+        fallback = default if default is not None else cls.SAFE
+        try:
+            return cls(int(value))
+        except (ValueError, TypeError):
+            return fallback
+
+    @classmethod
+    def from_distance(cls, distance_cm):
+        d = int(distance_cm)
+        if 0 < d <= 179:
+            return cls.CRITICAL
+        if 180 <= d <= 300:
+            return cls.WARNING
+        return cls.SAFE
+
+
+class NodeStatus(str, Enum):
+    ONLINE = 'ONLINE'
+    OFFLINE = 'OFFLINE'
+
+    @classmethod
+    def from_raw(cls, value):
+        normalized = str(value or cls.ONLINE.value).strip().upper()
+        return cls.OFFLINE if normalized == cls.OFFLINE.value else cls.ONLINE
+
+
+class DbBackend(str, Enum):
+    MYSQL = 'mysql'
+    POSTGRESQL = 'postgresql'
+    SQLITE = 'sqlite'
+
+
+class PayloadSecurityError(ValueError):
+    """Raised when an encrypted gateway envelope fails HMAC, timestamp, or AES verification."""
+
+
 app = Flask(__name__)
 app.secret_key = os.getenv('SECRET_KEY', 'riverguard-capstone-secret-key-2026')
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.getenv('RENDER', '').lower() in ('true', '1', 'yes')
+    or os.getenv('FORCE_HTTPS_COOKIES', '').lower() in ('true', '1', 'yes'),
+)
 CORS(app)
 
 db_path = os.path.join(app.root_path, 'river.db')
 
-# Must match gatewayApiKey in Main_Node_Fin03.ino / Main_Node_Fin04.ino (override via GATEWAY_API_KEY in Render)
+# Must match gatewayApiKey in Main_Node_Fin03..Fin07 (override via GATEWAY_API_KEY in Render)
 DEFAULT_GATEWAY_KEY = 'rg-gateway-2026-key'
+MAX_REPLAY_SKEW_SECONDS = 300
 
 # =========================================================
-# THREAD-SAFE IN-MEMORY CACHE FOR MULTI-USER SCALABILITY
+# THREAD-SAFE IN-MEMORY CACHE & SLIDING-WINDOW RATE LIMITER
 # =========================================================
 _cache_lock = threading.Lock()
 _telemetry_cache = {
@@ -49,9 +108,162 @@ _telemetry_cache = {
 }
 CACHE_TTL_SECONDS = 2.0
 
+_rate_lock = threading.Lock()
+_rate_buckets = {}
+
+
+def check_rate_limit(bucket_key, limit=15, window_seconds=60):
+    """Returns True if the request is within allowed rate limits, False if throttled."""
+    now = time.time()
+    with _rate_lock:
+        timestamps = [t for t in _rate_buckets.get(bucket_key, []) if (now - t) < window_seconds]
+        if len(timestamps) >= limit:
+            _rate_buckets[bucket_key] = timestamps
+            return False
+        timestamps.append(now)
+        _rate_buckets[bucket_key] = timestamps
+        return True
+
+
+def reset_rate_limits():
+    with _rate_lock:
+        _rate_buckets.clear()
+
+
+@app.after_request
+def apply_security_headers(response):
+    """Applies defense-in-depth HTTP security headers to mitigate MITM, XSS, and clickjacking."""
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'no-referrer')
+    response.headers.setdefault('Permissions-Policy', 'geolocation=(), microphone=(), camera=()')
+    response.headers.setdefault(
+        'Strict-Transport-Security',
+        'max-age=31536000; includeSubDomains'
+    )
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'"
+    )
+    if request.path.startswith(('/api/', '/login', '/register')):
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        response.headers['Pragma'] = 'no-cache'
+    return response
+
 
 def get_gateway_api_key():
     return os.getenv('GATEWAY_API_KEY', DEFAULT_GATEWAY_KEY).strip()
+
+
+def get_gateway_encryption_secret():
+    return os.getenv('GATEWAY_ENC_SECRET', get_gateway_api_key()).strip()
+
+
+def require_encrypted_gateway():
+    return os.getenv('REQUIRE_ENCRYPTED_GATEWAY', 'false').strip().lower() in ('true', '1', 'yes')
+
+
+# =========================================================
+# APPLICATION-LAYER ENCRYPTION (AES-256-CBC + HMAC-SHA256)
+# Hides request/response payloads even if TLS is intercepted by a MITM proxy.
+# =========================================================
+def derive_gateway_keys(secret=None):
+    """Derives independent 32-byte AES-256 and HMAC-SHA256 keys via SHA-256 domain separation."""
+    key_material = (secret if secret is not None else get_gateway_encryption_secret()).encode('utf-8')
+    enc_key = hashlib.sha256(key_material + b':enc').digest()
+    mac_key = hashlib.sha256(key_material + b':mac').digest()
+    return enc_key, mac_key
+
+
+def encrypt_gateway_payload(plaintext, secret=None, timestamp=None):
+    """Encrypts a UTF-8 string or JSON-serializable object into an authenticated AES-256-CBC envelope."""
+    if not isinstance(plaintext, str):
+        plaintext = json.dumps(plaintext, separators=(',', ':'))
+    enc_key, mac_key = derive_gateway_keys(secret)
+    iv = os.urandom(16)
+
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(plaintext.encode('utf-8')) + padder.finalize()
+
+    cipher = Cipher(algorithms.AES(enc_key), modes.CBC(iv))
+    encryptor = cipher.encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+
+    ts_val = int(time.time()) if timestamp is None else int(timestamp)
+    iv_b64 = base64.b64encode(iv).decode('ascii')
+    data_b64 = base64.b64encode(ciphertext).decode('ascii')
+    mac_input = f"1:{ts_val}:{iv_b64}:{data_b64}".encode('ascii')
+    sig = hmac.new(mac_key, mac_input, hashlib.sha256).hexdigest()
+
+    return {
+        "v": 1,
+        "ts": ts_val,
+        "iv": iv_b64,
+        "data": data_b64,
+        "sig": sig
+    }
+
+
+def is_encrypted_envelope(payload):
+    return (
+        isinstance(payload, dict)
+        and 'iv' in payload
+        and 'data' in payload
+        and 'sig' in payload
+    )
+
+
+def decrypt_gateway_payload(envelope, secret=None, max_skew_seconds=MAX_REPLAY_SKEW_SECONDS):
+    """
+    Verifies HMAC-SHA256 integrity, enforces anti-replay timestamp bounds, and
+    decrypts an AES-256-CBC gateway envelope back to its UTF-8 plaintext string.
+    """
+    if not is_encrypted_envelope(envelope):
+        raise PayloadSecurityError("Malformed encrypted payload envelope")
+
+    version = int(envelope.get('v', 1))
+    if version != 1:
+        raise PayloadSecurityError("Unsupported envelope version")
+
+    try:
+        ts_val = int(envelope.get('ts', 0))
+    except (ValueError, TypeError) as exc:
+        raise PayloadSecurityError("Invalid envelope timestamp") from exc
+
+    iv_b64 = str(envelope.get('iv', '')).strip()
+    data_b64 = str(envelope.get('data', '')).strip()
+    provided_sig = str(envelope.get('sig', '')).strip().lower()
+
+    enc_key, mac_key = derive_gateway_keys(secret)
+    mac_input = f"{version}:{ts_val}:{iv_b64}:{data_b64}".encode('ascii')
+    expected_sig = hmac.new(mac_key, mac_input, hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        raise PayloadSecurityError("HMAC signature mismatch (possible MITM tampering)")
+
+    if ts_val > 0 and max_skew_seconds is not None:
+        if abs(int(time.time()) - ts_val) > max_skew_seconds:
+            raise PayloadSecurityError("Timestamp outside allowed anti-replay window")
+
+    try:
+        iv = base64.b64decode(iv_b64, validate=True)
+        ciphertext = base64.b64decode(data_b64, validate=True)
+        if len(iv) != 16 or len(ciphertext) == 0 or (len(ciphertext) % 16) != 0:
+            raise PayloadSecurityError("Invalid IV or ciphertext block alignment")
+
+        cipher = Cipher(algorithms.AES(enc_key), modes.CBC(iv))
+        decryptor = cipher.decryptor()
+        padded = decryptor.update(ciphertext) + decryptor.finalize()
+
+        unpadder = sym_padding.PKCS7(128).unpadder()
+        plaintext_bytes = unpadder.update(padded) + unpadder.finalize()
+        return plaintext_bytes.decode('utf-8')
+    except PayloadSecurityError:
+        raise
+    except Exception as exc:
+        raise PayloadSecurityError("Ciphertext decryption failed") from exc
 
 
 def gateway_key_required(f):
@@ -83,7 +295,7 @@ def gateway_key_required(f):
     return decorated
 
 
-_active_db_backend = 'sqlite'
+_active_db_backend = DbBackend.SQLITE
 _active_env_sig = None
 _db_init_error = None
 
@@ -102,27 +314,27 @@ def _current_db_env_sig():
 def detect_configured_backend():
     """
     Detects which persistent cloud database backend is configured via environment variables:
-      - 'postgresql': DATABASE_URL / DB_URL starting with postgres:// or postgresql://, or DB_ENGINE=postgres
-      - 'mysql': DATABASE_URL / DB_URL starting with mysql:// / mysql+pymysql://, or DB_HOST set (BriquetteTrack style)
-      - 'sqlite': Local fallback when no cloud database variables are configured
+      - DbBackend.POSTGRESQL: DATABASE_URL / DB_URL starting with postgres:// or postgresql://, or DB_ENGINE=postgres
+      - DbBackend.MYSQL: DATABASE_URL / DB_URL starting with mysql:// / mysql+pymysql://, or DB_HOST set
+      - DbBackend.SQLITE: Local fallback when no cloud database variables are configured
     """
     db_url = (os.getenv('DATABASE_URL') or os.getenv('DB_URL') or '').strip()
     if db_url:
         lower_url = db_url.lower()
         if lower_url.startswith(('postgres://', 'postgresql://', 'postgresql+psycopg2://')):
-            return 'postgresql'
+            return DbBackend.POSTGRESQL
         if lower_url.startswith(('mysql://', 'mysql+pymysql://', 'mariadb://')):
-            return 'mysql'
+            return DbBackend.MYSQL
 
     db_host = os.getenv('DB_HOST', '').strip()
     if db_host:
         engine = os.getenv('DB_ENGINE', '').strip().lower()
         port = os.getenv('DB_PORT', '').strip()
         if engine in ('postgres', 'postgresql', 'pgsql') or port == '5432':
-            return 'postgresql'
-        return 'mysql'
+            return DbBackend.POSTGRESQL
+        return DbBackend.MYSQL
 
-    return 'sqlite'
+    return DbBackend.SQLITE
 
 
 def get_db_backend():
@@ -134,7 +346,7 @@ def get_db_backend():
 
 def is_mysql_configured():
     """Backward-compatible helper indicating active Cloud MySQL / TiDB Serverless backend."""
-    return get_db_backend() == 'mysql'
+    return get_db_backend() == DbBackend.MYSQL
 
 
 def _ensure_mysql_database_exists(base_kwargs, database):
@@ -253,7 +465,7 @@ def get_postgres_connection():
 
 
 def get_cloud_connection(backend):
-    if backend == 'postgresql':
+    if backend == DbBackend.POSTGRESQL:
         return get_postgres_connection()
     return get_mysql_connection()
 
@@ -283,7 +495,7 @@ def init_db():
 
     configured = detect_configured_backend()
 
-    if configured == 'postgresql':
+    if configured == DbBackend.POSTGRESQL:
         if not HAS_PSYCOPG2:
             _db_init_error = "psycopg2-binary not installed; falling back to SQLite"
             print(f"[WARN] {_db_init_error}")
@@ -349,13 +561,13 @@ def init_db():
                     conn.commit()
                 finally:
                     conn.close()
-                _active_db_backend = 'postgresql'
+                _active_db_backend = DbBackend.POSTGRESQL
                 return
             except Exception as e:
                 _db_init_error = f"{type(e).__name__}: Cloud PostgreSQL connection failed"
                 print(f"[WARN] Cloud PostgreSQL init failed ({e}), falling back to SQLite WAL.")
 
-    elif configured == 'mysql':
+    elif configured == DbBackend.MYSQL:
         if not HAS_PYMYSQL:
             _db_init_error = "PyMySQL not installed; falling back to SQLite"
             print(f"[WARN] {_db_init_error}")
@@ -429,7 +641,7 @@ def init_db():
                     conn.commit()
                 finally:
                     conn.close()
-                _active_db_backend = 'mysql'
+                _active_db_backend = DbBackend.MYSQL
                 return
             except Exception as e:
                 _db_init_error = f"{type(e).__name__}: Cloud MySQL connection failed"
@@ -504,7 +716,7 @@ def init_db():
 
     conn.commit()
     conn.close()
-    _active_db_backend = 'sqlite'
+    _active_db_backend = DbBackend.SQLITE
 
 
 init_db()
@@ -521,21 +733,21 @@ def admin_required(f):
 
 def compute_threat_mode(nodes_list):
     """
-    Matches Main_Node_Fin03.ino updateGlobalThreatLevel():
-    - Only considers ONLINE nodes
-    - 1..179 cm   -> Mode 3 (CRITICAL)
-    - 180..300 cm -> Mode 2 (WARNING)
-    - > 300 cm    -> Mode 1 (SAFE)
+    Matches Main_Node updateGlobalThreatLevel():
+    - Only considers NodeStatus.ONLINE nodes
+    - 1..179 cm   -> ThreatMode.CRITICAL (3)
+    - 180..300 cm -> ThreatMode.WARNING (2)
+    - > 300 cm    -> ThreatMode.SAFE (1)
     """
-    highest = 1
+    highest = ThreatMode.SAFE
     for n in nodes_list:
-        if str(n.get('status', 'ONLINE')).upper() == 'OFFLINE':
+        if NodeStatus.from_raw(n.get('status')) == NodeStatus.OFFLINE:
             continue
-        d = int(n.get('distance', 999))
-        if 0 < d <= 179:
-            return 3
-        elif 180 <= d <= 300 and highest < 3:
-            highest = 2
+        node_mode = ThreatMode.from_distance(n.get('distance', 999))
+        if node_mode == ThreatMode.CRITICAL:
+            return ThreatMode.CRITICAL
+        if node_mode > highest:
+            highest = node_mode
     return highest
 
 
@@ -546,13 +758,14 @@ def select_primary_node(all_nodes):
     """
     online_valid = [
         x for x in all_nodes
-        if str(x.get('status', 'ONLINE')).upper() != 'OFFLINE' and 0 < int(x.get('distance', 999)) < 999
+        if NodeStatus.from_raw(x.get('status')) != NodeStatus.OFFLINE
+        and 0 < int(x.get('distance', 999)) < 999
     ]
     if online_valid:
         return min(online_valid, key=lambda x: int(x['distance']))
     online_any = [
         x for x in all_nodes
-        if str(x.get('status', 'ONLINE')).upper() != 'OFFLINE'
+        if NodeStatus.from_raw(x.get('status')) != NodeStatus.OFFLINE
     ]
     return online_any[0] if online_any else all_nodes[0]
 
@@ -576,8 +789,15 @@ def validate_and_normalize_phone(raw_number):
     return None
 
 
+def _client_wants_encryption():
+    return (
+        request.headers.get('X-Encrypted', '').strip().lower() in ('1', 'true', 'yes')
+        or request.args.get('encrypted', '').strip().lower() in ('1', 'true', 'yes')
+    )
+
+
 # =========================================================
-# 2. ESP32 MAIN GATEWAY UPLOAD ROUTE (/api/upload) — API KEY PROTECTED
+# 2. ESP32 MAIN GATEWAY UPLOAD ROUTE (/api/upload) — API KEY + AES/HMAC PROTECTED
 # =========================================================
 @app.route('/api/upload', methods=['POST'])
 @gateway_key_required
@@ -585,12 +805,11 @@ def receive_hardware_data():
     """
     Receives real sensor telemetry from the ESP32 Main Gateway (protected by X-API-Key).
     Supports:
-      1. Main_Node_Fin03 combined JSON:
+      1. Main_Node_Fin07 AES-256-CBC + HMAC-SHA256 encrypted JSON envelope:
+         {"v": 1, "ts": <epoch>, "iv": "<b64>", "data": "<b64>", "sig": "<hmac-hex>"}
+      2. Main_Node_Fin03..Fin06 combined JSON:
          {"mode": 1, "nodes": [{"id": 1, "distance": 320, "battery": 95, "rssi": -68, "status": "ONLINE"}, ...]}
-      2. Main_Node_Fin02 per-node form POST:
-         mode=1&node_id=1&distance=320&battery=95&status=ONLINE
-      3. Legacy form/JSON:
-         mode=1&node1=320
+      3. Main_Node_Fin02 per-node form POST & legacy node1/node2/node3 payloads
     """
     try:
         payload = {}
@@ -600,6 +819,21 @@ def receive_hardware_data():
             payload = request.form.to_dict()
         else:
             payload = request.get_json(force=True, silent=True) or {}
+
+        used_encryption = False
+        if is_encrypted_envelope(payload):
+            try:
+                decrypted_text = decrypt_gateway_payload(payload)
+                payload = json.loads(decrypted_text)
+                if not isinstance(payload, dict):
+                    return jsonify({"error": "Invalid decrypted telemetry format"}), 400
+                used_encryption = True
+            except PayloadSecurityError:
+                return jsonify({"error": "Payload integrity verification failed"}), 403
+            except json.JSONDecodeError:
+                return jsonify({"error": "Malformed decrypted telemetry JSON"}), 400
+        elif require_encrypted_gateway():
+            return jsonify({"error": "Encrypted gateway payload required"}), 400
 
         incoming_nodes = []
         raw_mode = payload.get('mode', payload.get('threat'))
@@ -613,7 +847,7 @@ def receive_hardware_data():
                         "distance": int(float(item.get('distance', 999))),
                         "battery": int(float(item.get('battery', 100))),
                         "rssi": int(float(item['rssi'])) if item.get('rssi') is not None else None,
-                        "status": str(item.get('status', 'ONLINE')).upper()
+                        "status": NodeStatus.from_raw(item.get('status')).value
                     })
         elif 'node_id' in payload:
             nid = int(payload['node_id'])
@@ -622,7 +856,7 @@ def receive_hardware_data():
                 "distance": int(float(payload.get('distance', 999))),
                 "battery": int(float(payload.get('battery', 100))),
                 "rssi": int(float(payload['rssi'])) if payload.get('rssi') is not None else None,
-                "status": str(payload.get('status', 'ONLINE')).upper()
+                "status": NodeStatus.from_raw(payload.get('status')).value
             })
         elif 'node1' in payload or 'node_1' in payload or 'distance' in payload:
             d1 = int(float(payload.get('node1', payload.get('node_1', payload.get('distance', 999)))))
@@ -631,7 +865,7 @@ def receive_hardware_data():
                 "distance": d1,
                 "battery": 100,
                 "rssi": None,
-                "status": "ONLINE"
+                "status": NodeStatus.ONLINE.value
             })
             if payload.get('node2') or payload.get('node_2'):
                 d2 = int(float(payload.get('node2', payload.get('node_2', 999))))
@@ -641,7 +875,7 @@ def receive_hardware_data():
                         "distance": d2,
                         "battery": 100,
                         "rssi": None,
-                        "status": "ONLINE"
+                        "status": NodeStatus.ONLINE.value
                     })
             if payload.get('node3') or payload.get('node_3'):
                 d3 = int(float(payload.get('node3', payload.get('node_3', 999))))
@@ -651,7 +885,7 @@ def receive_hardware_data():
                         "distance": d3,
                         "battery": 100,
                         "rssi": None,
-                        "status": "ONLINE"
+                        "status": NodeStatus.ONLINE.value
                     })
 
         if not incoming_nodes:
@@ -660,12 +894,12 @@ def receive_hardware_data():
         utc_now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         backend = get_db_backend()
 
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
                     for n in incoming_nodes:
-                        if backend == 'postgresql':
+                        if backend == DbBackend.POSTGRESQL:
                             cursor.execute('''
                                 INSERT INTO node_states (node_id, distance, battery, rssi, status, updated_at)
                                 VALUES (%s, %s, %s, %s, %s, %s)
@@ -694,7 +928,7 @@ def receive_hardware_data():
                     ''')
                     all_nodes = [dict(r) for r in cursor.fetchall()]
 
-                    system_mode = int(raw_mode) if raw_mode is not None else compute_threat_mode(all_nodes)
+                    system_mode = int(ThreatMode.from_raw(raw_mode) if raw_mode is not None else compute_threat_mode(all_nodes))
                     primary_node_obj = select_primary_node(all_nodes)
                     primary_dist = int(primary_node_obj['distance'])
                     primary_nid = int(primary_node_obj['id'])
@@ -728,7 +962,7 @@ def receive_hardware_data():
                 ''').fetchall()
                 all_nodes = [dict(r) for r in rows]
 
-                system_mode = int(raw_mode) if raw_mode is not None else compute_threat_mode(all_nodes)
+                system_mode = int(ThreatMode.from_raw(raw_mode) if raw_mode is not None else compute_threat_mode(all_nodes))
                 primary_node_obj = select_primary_node(all_nodes)
                 primary_dist = int(primary_node_obj['distance'])
                 primary_nid = int(primary_node_obj['id'])
@@ -745,10 +979,13 @@ def receive_hardware_data():
             _telemetry_cache["rows"] = None
             _telemetry_cache["updated_at"] = 0.0
 
+        if used_encryption or _client_wants_encryption():
+            return jsonify(encrypt_gateway_payload({"status": "OK", "mode": system_mode})), 200
+
         return "OK", 200
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        return jsonify({"error": "Failed to process gateway telemetry"}), 500
 
 
 # =========================================================
@@ -766,7 +1003,7 @@ def get_latest_data():
                 return resp, 200
 
         backend = get_db_backend()
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
@@ -805,11 +1042,19 @@ def get_latest_data():
                     parsed_nodes = []
 
             if not parsed_nodes:
-                parsed_nodes = [{"id": 1, "distance": n1, "battery": 100, "rssi": None, "status": "ONLINE"}]
+                parsed_nodes = [{
+                    "id": 1,
+                    "distance": n1,
+                    "battery": 100,
+                    "rssi": None,
+                    "status": NodeStatus.ONLINE.value
+                }]
 
+            mode_enum = ThreatMode.from_raw(r['global_mode'])
             data.append({
                 "time": ts_str,
-                "mode": int(r['global_mode']),
+                "mode": int(mode_enum),
+                "mode_label": mode_enum.name,
                 "distance": n1,
                 "nodes": parsed_nodes
             })
@@ -822,25 +1067,30 @@ def get_latest_data():
         resp.headers['Cache-Control'] = 'no-store'
         return resp, 200
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        return jsonify({"error": "Failed to fetch sensor telemetry"}), 500
 
 
 # =========================================================
-# 4. SMS GATEWAY FETCH NUMBERS ROUTE (/api/get_numbers) — API KEY PROTECTED
+# 4. SMS GATEWAY FETCH NUMBERS ROUTE (/api/get_numbers) — API KEY + AES/HMAC PROTECTED
 # =========================================================
 @app.route('/api/get_numbers', methods=['GET'])
 @gateway_key_required
 def get_numbers():
     """
     Returns active registered mobile numbers for Main_Node SIM800L (protected by X-API-Key).
-    - Default plain-text: +639171111111,+639182222222 (backward-compatible with Fin03 / Fin04)
-    - ?with_ids=1 plain-text: 1:+639171111111,2:+639182222222 (used by Fin05 confirmation SMS watermark)
+    - Header X-Encrypted: 1 (or ?encrypted=1): AES-256-CBC + HMAC-SHA256 encrypted JSON envelope
+    - Default plain-text: +639171111111,+639182222222 (backward-compatible with Fin03..Fin06)
+    - ?with_ids=1 plain-text: 1:+639171111111,2:+639182222222
     - ?format=json: {"numbers": [...], "records": [{"id": 1, "mobile_number": "..."}], "count": N}
     """
     try:
+        wants_encrypted = _client_wants_encryption()
+        if require_encrypted_gateway() and not wants_encrypted:
+            return jsonify({"error": "Encrypted gateway request required"}), 400
+
         backend = get_db_backend()
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
@@ -863,6 +1113,13 @@ def get_numbers():
                 conn.close()
 
         nums = [r['mobile_number'] for r in records]
+        plain_csv = ",".join(nums)
+
+        if wants_encrypted:
+            envelope = encrypt_gateway_payload(plain_csv)
+            resp = jsonify(envelope)
+            resp.headers['Cache-Control'] = 'no-store'
+            return resp, 200
 
         if request.args.get('format', '').lower() == 'json':
             resp = jsonify({"numbers": nums, "records": records, "count": len(nums)})
@@ -873,10 +1130,10 @@ def get_numbers():
             with_ids_str = ",".join(f"{r['id']}:{r['mobile_number']}" for r in records)
             return Response(with_ids_str, mimetype='text/plain', status=200, headers={'Cache-Control': 'no-store'})
 
-        return Response(",".join(nums), mimetype='text/plain', status=200, headers={'Cache-Control': 'no-store'})
-    except Exception as e:
-        if request.args.get('format', '').lower() == 'json':
-            return jsonify({"error": str(e), "numbers": []}), 500
+        return Response(plain_csv, mimetype='text/plain', status=200, headers={'Cache-Control': 'no-store'})
+    except Exception:
+        if request.args.get('format', '').lower() == 'json' or _client_wants_encryption():
+            return jsonify({"error": "Failed to retrieve contact directory", "numbers": []}), 500
         return Response("ERROR", mimetype='text/plain', status=500, headers={'Cache-Control': 'no-store'})
 
 
@@ -906,6 +1163,10 @@ def register_page():
 @app.route('/api/register', methods=['POST'])
 def register_mobile_number():
     try:
+        client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or 'local').split(',')[0].strip()
+        if not check_rate_limit(f"register:{client_ip}", limit=15, window_seconds=60):
+            return jsonify({"error": "Too many registration attempts. Please try again later."}), 429
+
         body = request.get_json(silent=True) or request.form.to_dict()
         raw_phone = body.get('mobile_number', '')
         full_name = str(body.get('full_name', '')).strip()[:120]
@@ -924,7 +1185,7 @@ def register_mobile_number():
         admin_id_fk = session.get('admin_id') if session.get('admin_logged_in') else None
         backend = get_db_backend()
 
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
@@ -967,8 +1228,8 @@ def register_mobile_number():
             "mobile_number": normalized_phone
         }), 201
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        return jsonify({"error": "Registration failed. Please try again."}), 500
 
 
 # =========================================================
@@ -981,12 +1242,16 @@ def admin_login():
 
     error_msg = None
     if request.method == 'POST':
+        client_ip = request.headers.get('X-Forwarded-For', request.remote_addr or 'local').split(',')[0].strip()
+        if not check_rate_limit(f"login:{client_ip}", limit=10, window_seconds=60):
+            return render_template('login.html', error="Too many login attempts. Please wait a minute."), 429
+
         identifier = request.form.get('identifier', '').strip()
         password = request.form.get('password', '')
 
         admin_row = None
         backend = get_db_backend()
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
@@ -1034,7 +1299,7 @@ def admin_logout():
 def list_registered_numbers():
     try:
         backend = get_db_backend()
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
@@ -1072,8 +1337,8 @@ def list_registered_numbers():
                 "created_at": ts_str
             })
         return jsonify(result), 200
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        return jsonify({"error": "Failed to load registered numbers"}), 500
 
 
 @app.route('/api/admin/numbers/<int:record_id>', methods=['DELETE'])
@@ -1082,7 +1347,7 @@ def delete_registered_number(record_id):
     try:
         deleted = 0
         backend = get_db_backend()
-        if backend in ('mysql', 'postgresql'):
+        if backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL):
             conn = get_cloud_connection(backend)
             try:
                 with conn.cursor() as cursor:
@@ -1123,9 +1388,11 @@ def health_check():
     configured = detect_configured_backend()
     payload = {
         "status": "ok",
-        "db_backend": backend,
-        "configured_backend": configured,
-        "persistent": backend in ('mysql', 'postgresql')
+        "db_backend": backend.value if isinstance(backend, DbBackend) else str(backend),
+        "configured_backend": configured.value if isinstance(configured, DbBackend) else str(configured),
+        "persistent": backend in (DbBackend.MYSQL, DbBackend.POSTGRESQL),
+        "gateway_encryption": "AES-256-CBC+HMAC-SHA256",
+        "require_encrypted_gateway": require_encrypted_gateway()
     }
     if _db_init_error:
         payload["db_warning"] = _db_init_error
@@ -1136,4 +1403,4 @@ def health_check():
 
 if __name__ == '__main__':
     port = int(os.getenv('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=True)
+    app.run(host='0.0.0.0', port=port, debug=False)
